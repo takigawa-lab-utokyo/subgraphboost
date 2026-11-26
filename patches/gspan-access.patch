@@ -1,0 +1,12 @@
+--- a/gspan.h
++++ b/gspan.h
+@@ -113,6 +113,9 @@
+   bool min_checker(vector<DFSCode>&, Graph&, Tracers&);
+   int  scan_gspan(GraphToTracers&, PairSorter&, map<int,PairSorter,greater<int> >&);
+  public:
++  // Narrow access shim for the adapter that keeps the search tree.
++  friend struct GspanAccess;
++  Gspan(): out_instances(false), minsup(0), maxpat((unsigned int)-1) {}
+   bool out_instances;
+   unsigned int minsup;
+   unsigned int maxpat;

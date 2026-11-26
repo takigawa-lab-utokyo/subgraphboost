@@ -1,0 +1,664 @@
+Changes to GASTON 1.1 (Nijssen and Kok) used by this repository.
+
+GASTON is distributed under the GNU General Public License, version 2, and so
+is this patch; see LICENSE.GPL-2.0 in this repository, a copy of LICENSE in the GASTON archive.  The Makefile downloads
+gaston-1.1.tar.gz, checks its SHA-256 digest and applies this patch under build/.
+It replaces the globals of main.cpp and adds a state reset (reset.h,
+globals.cpp), loads graphs from memory instead of a file, widens the label
+types, joins occurrence lists in time proportional to the shorter list, and
+gives the pattern classes the access src/gaston/retained.inc needs to
+traverse the patterns it retains across searches.  It also fixes the graph
+normal form for trees whose backbone has the same edge labels both ways
+(A-B-A-B): GASTON 1.1 compared such a tree with a code whose first path
+starts at the other center, and so dropped cyclic patterns grown from it.
+
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/database.cpp b/gaston/database.cpp
+--- a/gaston/database.cpp
++++ b/gaston/database.cpp
+@@ -3,6 +3,7 @@
+ #include "database.h"
+ #include <algorithm>
+ #include <iostream>
++#include <stdexcept>
+ 
+ ostream &operator<< ( ostream &stream, DatabaseTreeEdge &databasetreeedge ) {
+   stream << "DatabaseTreeEdge; edgelabel: " << databasetreeedge.edgelabel << "; tonode: " << databasetreeedge.tonode << endl;
+@@ -195,6 +196,138 @@
+   }
+ }
+ 
++
++// loadTree mirrors readTree, reading from an InputGraph instead of a file.
++void Database::loadTree ( const InputGraph &graph, Tid tid ) {
++  DatabaseTreePtr tree = new DatabaseTree ( tid );
++  trees.push_back ( tree );
++
++  int nodessize = graph.nodelabels.size (), edgessize = 0;
++  if ( nodessize >= (int) NONODE )
++    throw std::runtime_error ( "gaston: graph has too many nodes for NodeId" );
++  static vector<DatabaseTreeNode> nodes;
++  static vector<vector<DatabaseTreeEdge> > edges;
++  nodes.resize ( 0 );
++
++  for ( int v = 0; v < nodessize; v++ ) {
++    InputNodeLabel inputnodelabel = graph.nodelabels[v];
++    map_insert_pair ( nodelabelmap ) p = nodelabelmap.insert ( make_pair ( inputnodelabel, nodelabels.size () ) );
++    if ( p.second ) {
++      if ( nodelabels.size () >= (size_t) NONODELABEL )
++        throw std::runtime_error ( "gaston: node-label index capacity exceeded" );
++      vector_push_back ( DatabaseNodeLabel, nodelabels, nodelabel );
++      nodelabel.inputlabel = inputnodelabel;
++      nodelabel.occurrences.parent = NULL;
++      nodelabel.occurrences.number = 1;
++      nodelabel.lasttid = tid;
++    }
++    else {
++      DatabaseNodeLabel &nodelabel = nodelabels[p.first->second];
++      if ( nodelabel.lasttid != tid )
++        nodelabel.frequency++;
++      nodelabel.lasttid = tid;
++    }
++    vector_push_back ( DatabaseTreeNode, nodes, node );
++    node.nodelabel = p.first->second;
++    node.incycle = false;
++  }
++
++  tree->nodes.reserve ( nodessize );
++  if ( edges.size () < nodessize )
++    edges.resize ( nodessize );
++  for ( int i = 0; i < nodessize; i++ ) {
++    edges[i].resize ( 0 );
++    tree->nodes.push_back ( nodes[i] );
++  }
++
++  for ( size_t e = 0; e < graph.edges.size (); e++ ) {
++    int nodeid1 = graph.edges[e].from, nodeid2 = graph.edges[e].to;
++    InputEdgeLabel inputedgelabel = graph.edges[e].label;
++    NodeLabel node2label = tree->nodes[nodeid2].nodelabel;
++    NodeLabel node1label = tree->nodes[nodeid1].nodelabel;
++    if ( node1label > node2label ) {
++      NodeLabel temp = node1label;
++      node1label = node2label;
++      node2label = temp;
++    }
++    CombinedInputLabel combinedinputlabel = combineInputLabels ( inputedgelabel, node1label, node2label );
++
++    map_insert_pair ( edgelabelmap ) p = edgelabelmap.insert ( make_pair ( combinedinputlabel, edgelabels.size () ) );
++    if ( p.second ) {
++      if ( edgelabels.size () >= (size_t) NOEDGELABEL )
++        throw std::runtime_error ( "gaston: edge-label index capacity exceeded" );
++      vector_push_back ( DatabaseEdgeLabel, edgelabels, edgelabel );
++      edgelabel.fromnodelabel = node1label;
++      edgelabel.tonodelabel = node2label;
++      edgelabel.inputedgelabel = inputedgelabel;
++      edgelabel.lasttid = tid;
++    }
++    else {
++      DatabaseEdgeLabel &edgelabel = edgelabels[p.first->second];
++      if ( edgelabel.lasttid != tid )
++        edgelabel.frequency++;
++      edgelabel.lasttid = tid;
++    }
++
++    vector_push_back ( DatabaseTreeEdge, edges[nodeid1], edge );
++    edge.edgelabel = p.first->second;
++    edge.tonode = nodeid2;
++
++    vector_push_back ( DatabaseTreeEdge, edges[nodeid2], edge2 );
++    edge2.edgelabel = p.first->second;
++    edge2.tonode = nodeid1;
++
++    edgessize++;
++  }
++
++  tree->edges = new DatabaseTreeEdge[edgessize * 2 + 1];
++  int pos = 0;
++  for ( int i = 0; i < nodessize; i++ ) {
++    int s = edges[i].size ();
++    tree->nodes[i].edges._size = s;
++    tree->nodes[i].edges.array = tree->edges + pos;
++    for ( int j = 0; j < s; j++, pos++ ) {
++      tree->edges[pos] = edges[i][j];
++    }
++  }
++
++  static vector<int> nodestack;
++  static vector<bool> visited1, visited2;
++  nodestack.resize ( 0 );
++  visited1.resize ( 0 );
++  visited1.resize ( nodessize, false );
++  visited2.resize ( 0 );
++  visited2.resize ( nodessize, false );
++  for ( int i = 0; i < nodessize; i++ ) {
++    if ( !visited1[i] ) {
++      nodestack.push_back ( i );
++      visited1[i] = visited2[i] = true;
++      determineCycledNodes ( tree, nodestack, visited1, visited2 );
++      visited2[i] = false;
++      nodestack.pop_back ();
++    }
++  }
++}
++
++void Database::load ( const vector<InputGraph> &graphs ) {
++  clear ();
++  for ( Tid tid = 0; tid < graphs.size (); tid++ )
++    loadTree ( graphs[tid], tid );
++}
++
++void Database::clear () {
++  for ( int i = 0; i < trees.size (); i++ ) {
++    delete [] trees[i]->edges;
++    delete trees[i];
++  }
++  trees.clear ();
++  nodelabels.clear ();
++  edgelabels.clear ();
++  nodelabelmap.clear ();
++  edgelabelmap.clear ();
++  edgelabelsindexes.clear ();
++}
++
+ void Database::determineCycledNodes ( DatabaseTreePtr tree, vector<int> &nodestack, vector<bool> &visited1, vector<bool> &visited2 ) {
+   int node = nodestack.back ();
+   pvector<DatabaseTreeEdge> &edges = tree->nodes[node].edges;
+@@ -302,6 +435,5 @@
+ }
+ 
+ Database::~Database () {
+-  for ( int i = 0; i < trees.size (); i++ )
+-    delete trees[i];
++  clear ();
+ }
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/database.h b/gaston/database.h
+--- a/gaston/database.h
++++ b/gaston/database.h
+@@ -3,6 +3,8 @@
+ #ifndef DATABASE_H
+ #define DATABASE_H
+ #include <iostream>
++#include <tuple>
++#include <cstdint>
+ #include <vector>
+ #include <map>
+ #include <fstream>
+@@ -11,12 +13,12 @@
+ 
+ using namespace std;
+ 
+-typedef short InputEdgeLabel;
+-typedef short InputNodeLabel;
+-typedef short InputNodeId;
+-typedef unsigned int CombinedInputLabel;
+-#define combineInputLabels(label1,label2,label3) (label1 | ( ((unsigned int) label2 ) << 16 ) | ( ( (unsigned int) label3 ) << 24 ) )
+-// maximum 255 node labels for now.
++typedef std::int32_t InputEdgeLabel;
++typedef std::int32_t InputNodeLabel;
++typedef std::int32_t InputNodeId;
++// No bit packing: input labels and internal label indices must not alias.
++typedef std::tuple<InputEdgeLabel,NodeLabel,NodeLabel> CombinedInputLabel;
++#define combineInputLabels(label1,label2,label3) std::make_tuple((InputEdgeLabel)(label1),(NodeLabel)(label2),(NodeLabel)(label3))
+ 
+ 
+ #define NOINPUTEDGELABEL ((InputEdgeLabel) -1)
+@@ -89,6 +91,13 @@
+   DatabaseEdgeLabel (): frequency ( 1 ) { }
+ };
+ 
++// in-memory input graph (replaces parsing in read()).
++struct InputEdge { int from, to, label; };
++struct InputGraph {
++  vector<int> nodelabels;
++  vector<InputEdge> edges; // undirected, in input order
++};
++
+ class Database {
+   public:
+     Database () { }
+@@ -106,6 +115,10 @@
+ 
+      // "read" reads the input file, and determines the frequency counts for node labels and (combined) edge labels
+     void read ( FILE *input );
++     // same as read(), from memory; tree i is graphs[i].
++    void load ( const vector<InputGraph> &graphs );
++     // frees all trees and label tables.
++    void clear ();
+ 
+      // after "read", determines the frequency of edges, using DatabaseNodeLabel's edgelasttid/edgelabelfrequency
+     void edgecount ();
+@@ -121,6 +134,7 @@
+     ~Database ();
+   private:
+     void readTree ( FILE *input, Tid tid );
++    void loadTree ( const InputGraph &graph, Tid tid );
+     void determineCycledNodes ( DatabaseTreePtr tree, vector<int> &nodestack, vector<bool> &visited1, vector<bool> &visited2 );
+ };
+ 
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/globals.cpp b/gaston/globals.cpp
+--- a/gaston/globals.cpp
++++ b/gaston/globals.cpp
+@@ -0,0 +1,40 @@
++// globals.cpp
++// Replaces the globals of GASTON 1.1's
++// main.cpp (which is not used) and adds a state reset between runs.
++#include <stdio.h>
++#include "misc.h"
++#include "database.h"
++#include "legoccurrence.h"
++#include "closeleg.h"
++#include "graphstate.h"
++#include "reset.h"
++
++Frequency minfreq = 1;
++Database database;
++Statistics statistics;
++bool dooutput = false;
++int phase = 3;
++int maxsize = ( 1 << ( sizeof(NodeId)*8 ) ) - 1; // unused: retained.inc stops at the edge limit
++FILE *output = NULL;
++
++void puti ( FILE *f, int i ) {
++  fprintf ( f, "%d", i );
++}
++
++void resetGastonState () {
++  candidatelegsoccurrences.clear ();
++  legoccurrences.elements.clear ();
++  candidatecloselegsoccs.clear ();
++  candidatecloselegsoccsused.clear ();
++  closelegsoccsused = false;
++  graphstate.nodes.clear ();
++  graphstate.deletededges.clear ();
++  graphstate.edgessize = 0;
++  graphstate.closecount = 0;
++  graphstate.treetuples = NULL;
++  graphstate.closetuples = NULL;
++  statistics.frequenttreenumbers.clear ();
++  statistics.frequentpathnumbers.clear ();
++  statistics.frequentgraphnumbers.clear ();
++  statistics.patternsize = 0;
++}
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/graphstate.cpp b/gaston/graphstate.cpp
+--- a/gaston/graphstate.cpp
++++ b/gaston/graphstate.cpp
+@@ -137,7 +137,9 @@
+ }
+ #endif
+ 
+-GraphState::GraphState () {
++GraphState::GraphState () : treetuples(NULL), closetuples(NULL),
++  backbonelength(0), startsecondpath(0), nasty(false), nastyleftlabel(0), centerlabel(0),
++  bicenterlabel(0), closecount(0), selfdone(false), edgessize(0) {
+ }
+ 
+ void GraphState::init () {
+@@ -825,11 +827,14 @@
+   // when we come here, we know that the path here equals the path in the status, so we can use the 'nasty case'
+   // bit of the status.
+   
+-  if ( nasty ) {
++  // The tree enumeration (patterntree.cpp) takes the left part of the
++  // backbone as the first path, not the center with the lower node label, so the
++  // center of that part is forced first here.
++  if ( nasty && bicenter ) {
+     int nodeid1 = queue[queuebegin];
+     int nodeid2 = queue[queuebegin-1];
+-    nodes_edgelabel[nodeid1] = GraphState::nodes[nodeid1].label; // in this way we force one end to be the first
+-    nodes_edgelabel[nodeid2] = GraphState::nodes[nodeid2].label;    
++    nodes_edgelabel[nodeid1] = GraphState::nodes[nodeid1].label != nastyleftlabel; // in this way we force one end to be the first
++    nodes_edgelabel[nodeid2] = GraphState::nodes[nodeid2].label != nastyleftlabel;
+   }
+   
+   // DO IT HERE
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/graphstate.h b/gaston/graphstate.h
+--- a/gaston/graphstate.h
++++ b/gaston/graphstate.h
+@@ -34,6 +34,7 @@
+     int startsecondpath; // the position of the second part of the backbone in
+                          // the treetuples.
+     bool nasty;  // nasty == A-B-A-B-A-B -like cases
++    NodeLabel nastyleftlabel; // label of the center of the first path when nasty
+     NodeLabel centerlabel;
+     EdgeLabel bicenterlabel;
+     int closecount;
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/legoccurrence.cpp b/gaston/legoccurrence.cpp
+--- a/gaston/legoccurrence.cpp
++++ b/gaston/legoccurrence.cpp
+@@ -40,7 +40,28 @@
+   return stream;
+ }
+ 
++static const vector<OccurrenceId> &occurrence_starts ( LegOccurrences &occs ) {
++  const vector<LegOccurrence> &elements = occs.elements;
++  if ( occs.starts_data == elements.data () && !occs.starts.empty () )
++    return occs.starts;
++  const OccurrenceId last = elements.empty () ? 0 : elements.back ().occurrenceid;
++  occs.starts.assign ( last + 2, 0 );
++  OccurrenceId x = 0;
++  for ( OccurrenceId i = 0; i < elements.size (); i++ )
++    while ( x <= elements[i].occurrenceid )
++      occs.starts[x++] = i;
++  while ( x <= last + 1 )
++    occs.starts[x++] = elements.size ();
++  occs.starts_data = elements.data ();
++  return occs.starts;
++}
++
+ // This function is on the critical path. Its efficiency is MOST important.
++// Both lists are sorted by occurrenceid (the parent embedding). The shorter
++// list is walked group by group and the matching group of the longer list is
++// found through its starts index, so a join costs the shorter list's length.
++// The output order is that of a merge: by occurrenceid, then by the index
++// in legoccsdata1, then by the index in legoccsdata2.
+ LegOccurrencesPtr join ( LegOccurrences &legoccsdata1, NodeId connectingnode, LegOccurrences &legoccsdata2 ) {
+   if ( graphstate.getNodeDegree ( connectingnode ) == graphstate.getNodeMaxDegree ( connectingnode ) ) 
+     return NULL;
+@@ -51,66 +72,49 @@
+   legoccurrences.elements.resize ( 0 );
+   legoccurrences.maxdegree = 0;
+   legoccurrences.selfjoin = 0;
+-  //legoccurrences.elements.reserve ( legoccs1.size () * 2 ); // increased memory usage, and speed!
+-  OccurrenceId j = 0, k = 0, l, m;
+-  unsigned int legoccs1size = legoccs1.size (), legoccs2size = legoccs2.size (); // this increases speed CONSIDERABLY!
++  const unsigned int legoccs1size = legoccs1.size (), legoccs2size = legoccs2.size ();
+   Tid lastself = NOTID;
++  const bool walk1 = legoccs1size <= legoccs2size;
++  vector<LegOccurrence> &walked = walk1 ? legoccs1 : legoccs2;
++  const vector<OccurrenceId> &starts = occurrence_starts ( walk1 ? legoccsdata2 : legoccsdata1 );
++  const OccurrenceId lastid = starts.size () - 2;
++  const unsigned int walkedsize = walked.size ();
+ 
+-  do {
+-    while ( j < legoccs1size && legoccs1[j].occurrenceid < legoccs2[k].occurrenceid ) {
+-      j++;
+-    }
+-    if ( j < legoccs1size ) {
+-      LegOccurrence &jlegocc = legoccs1[j];
+-      while ( k < legoccs2size && legoccs2[k].occurrenceid < jlegocc.occurrenceid ) {
+-        k++;
+-      }
+-      if ( k < legoccs2size ) {
+-        if ( legoccs2[k].occurrenceid == jlegocc.occurrenceid ) {
+-          m = j;
+-          do {
+-            j++;
++  for ( OccurrenceId w = 0; w < walkedsize; ) {
++    const OccurrenceId id = walked[w].occurrenceid;
++    OccurrenceId wend = w + 1;
++    while ( wend < walkedsize && walked[wend].occurrenceid == id ) wend++;
++    if ( id > lastid ) break;
++    const OccurrenceId o = starts[id], oend = starts[id + 1];
++    if ( o < oend ) {
++      const OccurrenceId m = walk1 ? w : o, j = walk1 ? wend : oend;
++      const OccurrenceId l = walk1 ? o : w, k = walk1 ? oend : wend;
++      const LegOccurrence &jlegocc = legoccs1[m];
++      const auto& graph_nodes = database.trees[jlegocc.tid]->nodes;
++      bool add = false;
++      for ( OccurrenceId m2 = m; m2 < j; m2++ ) {
++        int d = 0;
++        for ( OccurrenceId l2 = l; l2 < k; l2++ ) {
++          NodeId tonodeid = legoccs2[l2].tonodeid;
++          if ( legoccs1[m2].tonodeid != tonodeid ) {
++            legoccurrences.elements.push_back ( LegOccurrence ( jlegocc.tid, m2, tonodeid, legoccs2[l2].fromnodeid ) );
++            setmax ( legoccurrences.maxdegree, graph_nodes[tonodeid].edges.size () );
++            add = true;
++            d++;
+           }
+-          while ( j < legoccs1size && legoccs1[j].occurrenceid == jlegocc.occurrenceid );
+-          l = k;
+-          do {
+-            k++;
+-          }
+-          while ( k < legoccs2size && legoccs2[k].occurrenceid == jlegocc.occurrenceid );
+-	  bool add = false;
+-          for ( OccurrenceId m2 = m; m2 < j; m2++ ) {
+-            int d = 0;
+-            for ( OccurrenceId l2 = l; l2 < k; l2++ ) {
+-	      NodeId tonodeid = legoccs2[l2].tonodeid;
+-              if ( legoccs1[m2].tonodeid !=  tonodeid ) {
+-                legoccurrences.elements.push_back ( LegOccurrence ( jlegocc.tid, m2, tonodeid, legoccs2[l2].fromnodeid ) );
+-                setmax ( legoccurrences.maxdegree, database.trees[jlegocc.tid]->nodes[tonodeid].edges.size () );
+-		add = true;
+-		d++;
+-              }
+-            }
+-	    if ( d > 1 && jlegocc.tid != lastself ) {
+-	      lastself = jlegocc.tid;
+-	      legoccurrences.selfjoin++;
+-	    }
+-	  }
+-	  	  
+-	  if ( jlegocc.tid != lasttid && add ) {
+-            lasttid = jlegocc.tid;
+-	    frequency++;
+-	  }
+-
+-          if ( k == legoccs2size )
+-            break;
+         }
++        if ( d > 1 && jlegocc.tid != lastself ) {
++          lastself = jlegocc.tid;
++          legoccurrences.selfjoin++;
++        }
+       }
+-      else
+-        break;
++      if ( jlegocc.tid != lasttid && add ) {
++        lasttid = jlegocc.tid;
++        frequency++;
++      }
+     }
+-    else
+-      break;
++    w = wend;
+   }
+-  while ( true );
+ 
+   if ( frequency >= minfreq ) {
+     legoccurrences.parent = &legoccsdata1;
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/legoccurrence.h b/gaston/legoccurrence.h
+--- a/gaston/legoccurrence.h
++++ b/gaston/legoccurrence.h
+@@ -32,7 +32,12 @@
+   Frequency selfjoin;
+   short unsigned int maxdegree;
+   Frequency frequency;
+-  LegOccurrences () : frequency ( 0 ), selfjoin ( 0 ) { }
++  // Lazily built by join: starts[x] is the first element whose occurrenceid
++  // is not below x, for x up to the last occurrenceid + 1. Valid only while
++  // elements is unchanged; store() discards it.
++  vector<OccurrenceId> starts;
++  const LegOccurrence *starts_data;
++  LegOccurrences () : frequency ( 0 ), selfjoin ( 0 ), starts_data ( NULL ) { }
+ };
+ 
+ ostream &operator<< ( ostream &stream, vector<LegOccurrence> &occs );
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/misc.h b/gaston/misc.h
+--- a/gaston/misc.h
++++ b/gaston/misc.h
+@@ -3,11 +3,12 @@
+ #ifndef MISC_H
+ #define MISC_H
+ #include <vector>
++#include <cstdint>
+ #include <stdio.h>
+ using namespace std;
+ 
+-typedef unsigned char EdgeLabel; // combined node-edge label of the input file.
+-typedef unsigned char NodeLabel;
++typedef std::uint32_t EdgeLabel; // combined node-edge label of the input file.
++typedef std::uint32_t NodeLabel;
+ typedef unsigned short NodeId;
+ typedef unsigned int Depth; // unsigned int is more efficient than short, but requires more memory...
+ typedef unsigned int Tid;
+@@ -31,7 +32,8 @@
+ // can be used to obtain a type when inserting into a map
+ #define map_insert_pair(_type) typedef typeof(_type) T##_type; pair<T##_type::iterator,bool>
+ 
+-#define store(a,b) { if ( (b).elements.capacity () - (b).elements.size () > (b).elements.size () / 2 ) (a) = (b); else swap ( (a), (b) ); }
++#define store(a,b) { (a).starts.clear (); (a).starts_data = NULL; (b).starts.clear (); (b).starts_data = NULL; \
++  if ( (b).elements.capacity () - (b).elements.size () > (b).elements.size () / 2 ) (a) = (b); else swap ( (a), (b) ); }
+ 
+ extern bool dooutput;
+ extern int phase; // 3 : all, 2 : paths and trees, 1 : paths
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/path.cpp b/gaston/path.cpp
+--- a/gaston/path.cpp
++++ b/gaston/path.cpp
+@@ -12,9 +12,8 @@
+   nodelabels.push_back ( startnodelabel );
+   frontsymmetry = backsymmetry = totalsymmetry = 0;
+ 
+-  cout << "Root " << database.nodelabels[startnodelabel].inputlabel << endl;
+-
+   DatabaseNodeLabel &databasenodelabel = database.nodelabels[startnodelabel];
++  occs = &databasenodelabel.occurrences;
+ 
+   vector<EdgeLabel> edgelabelorder ( database.edgelabelsindexes.size () );
+   EdgeLabel j = 0;
+@@ -75,8 +74,7 @@
+ Path::Path ( Path &parentpath, unsigned int legindex ) {
+   PathLeg &leg = (*parentpath.legs[legindex]);
+   int positionshift;
+-  
+-  OUTPUT(parentpath.legs[legindex]->occurrences.frequency)
++  occs = &leg.occurrences;
+  
+   // fill in normalisation information, it seems a lot of code, but in fact it's just a lot
+   // of code to efficiently perform one walk through the edge/nodelabels arrays.
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/path.h b/gaston/path.h
+--- a/gaston/path.h
++++ b/gaston/path.h
+@@ -26,7 +26,9 @@
+ 
+ typedef PathLeg *PathLegPtr;
+ 
++namespace subgraphboost { struct GastonRetained; }
+ class Path {
++    friend struct subgraphboost::GastonRetained;
+   public:
+     Path ( NodeLabel startnodelabel );
+     ~Path ();
+@@ -43,6 +45,7 @@
+     int frontsymmetry; // which is lower, the front or front reverse?
+     int backsymmetry; // which is lower, the back or back reverse?
+     int totalsymmetry; // which is lower, from left to right, or the reverse?
++    LegOccurrences *occs; // occurrence list of this path (owned by the parent's leg)
+ 
+     friend ostream &operator<< ( ostream &stream, Path &path );
+ };
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/patterngraph.h b/gaston/patterngraph.h
+--- a/gaston/patterngraph.h
++++ b/gaston/patterngraph.h
+@@ -4,6 +4,7 @@
+ #define PATTERNGRAPH_H
+ #include <vector>
+ #include "closeleg.h"
++#include "legoccurrence.h"
+ 
+ using namespace std;
+ 
+@@ -14,11 +15,13 @@
+     void init ( vector<CloseLegPtr> &closelegssource, int legindex );
+     vector<CloseLegPtr> *closelegssource;
+     int legindex;
+-    PatternGraph  ( vector<CloseLegPtr> &closelegssource, int legindex ) {
++    LegOccurrences *treeoccs; // occurrences of the spanning tree; close occurrences index into it
++    PatternGraph  ( vector<CloseLegPtr> &closelegssource, int legindex, LegOccurrences *treeoccs ):
++      treeoccs ( treeoccs ) {
+       init ( closelegssource, legindex );
+     }
+     PatternGraph  ( PatternGraph &parentpatterngraph, int legindex ):
+-      closetuples ( parentpatterngraph.closetuples ) {
++      closetuples ( parentpatterngraph.closetuples ), treeoccs ( parentpatterngraph.treeoccs ) {
+       init ( parentpatterngraph.closelegs, legindex );
+     }
+     Frequency frequency; 
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/patterntree.cpp b/gaston/patterntree.cpp
+--- a/gaston/patterntree.cpp
++++ b/gaston/patterntree.cpp
+@@ -218,13 +218,13 @@
+ 
+ PatternTree::PatternTree ( Path &path, unsigned int legindex ) {
+   PathLeg &leg = (*path.legs[legindex]);
+-  
+-  OUTPUT(path.legs[legindex]->occurrences.frequency)
++  occs = &leg.occurrences;
+       
+   maxdepth = path.edgelabels.size () / 2 - 1;
+   int leftwalk, leftstart, rightwalk, rightstart;
+   LegOccurrencesPtr legoccurrencesptr;
+ 
++  graphstate.nasty = false;
+   addCloseExtensions ( closelegs, path.closelegs, leg.occurrences );
+ 
+   int nodesize2 = path.nodelabels.size () / 2;
+@@ -247,6 +247,7 @@
+       // furthermore the position of the extension determines to which path
+       // it is added
+     graphstate.nasty = ( leftwalk == -1 );
++    graphstate.nastyleftlabel = path.nodelabels[nodesize2 - 1];
+     if ( leftwalk == -1 || path.edgelabels[leftwalk] < path.edgelabels[rightwalk] ) {
+       // left part of the path should be the first path in the tree
+ 
+@@ -636,7 +637,6 @@
+     graphstate.bicenterlabel = path.edgelabels [ graphstate.backbonelength / 2 - 1 ];
+   else
+     graphstate.centerlabel = path.nodelabels [ ( graphstate.backbonelength - 1 ) / 2 ];
+-  graphstate.nasty = false;
+   graphstate.treetuples = &treetuples;
+   graphstate.closetuples = NULL;
+   graphstate.startsecondpath = nextpathstart;
+@@ -644,8 +644,7 @@
+ 
+ PatternTree::PatternTree ( PatternTree &parenttree, unsigned int legindex ) {
+   Leg &leg = * ( parenttree.legs[legindex] );
+-    
+-  OUTPUT(parenttree.legs[legindex]->occurrences.frequency)
++  occs = &leg.occurrences;
+ 
+   addCloseExtensions ( closelegs, parenttree.closelegs, leg.occurrences );
+   
+@@ -807,7 +806,7 @@
+   if ( phase > 2 )
+     for ( int i = 0; i < closelegs.size(); i++ ) {
+       graphstate.insertEdge ( closelegs[i]->tuple.from, closelegs[i]->tuple.to, closelegs[i]->tuple.label );
+-      PatternGraph p ( closelegs, i );
++      PatternGraph p ( closelegs, i, occs );
+       p.expand ();
+       graphstate.deleteEdge ( closelegs[i]->tuple.from, closelegs[i]->tuple.to );
+     }
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/patterntree.h b/gaston/patterntree.h
+--- a/gaston/patterntree.h
++++ b/gaston/patterntree.h
+@@ -33,7 +33,9 @@
+ 
+ typedef Leg *LegPtr;
+ 
++namespace subgraphboost { struct GastonRetained; }
+ class PatternTree {
++    friend struct subgraphboost::GastonRetained;
+   public:
+     PatternTree ( Path &path, unsigned int legindex );
+     ~PatternTree ();
+@@ -58,6 +60,7 @@
+     int secondpathleg;
+     vector<LegPtr> legs; // pointers used to avoid copy-constructor during a resize of the vector
+     vector<CloseLegPtr> closelegs;
++    LegOccurrences *occs; // occurrence list of this tree (owned by the parent's leg)
+     friend ostream &operator<< ( ostream &stream, PatternTree &patterntree );
+ #ifdef GRAPH_OUTPUT
+     friend void fillMatrix ( int **A, int &nextnode, int rootnode, NodeLabel rootlabel, 
+diff -ruN -x LICENSE -x Makefile -x README a/gaston/reset.h b/gaston/reset.h
+--- a/gaston/reset.h
++++ b/gaston/reset.h
+@@ -0,0 +1,10 @@
++// reset.h
++// Not part of GASTON 1.1.
++#ifndef RESET_H
++#define RESET_H
++
++// Clears all global search state so that another database can be mined in
++// the same process.
++void resetGastonState ();
++
++#endif

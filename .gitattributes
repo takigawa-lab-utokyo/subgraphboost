@@ -1,0 +1,4 @@
+# Preserve the upstream snapshot and its literal patch byte-for-byte, including
+# historical trailing whitespace.
+vendor/gspan/* -whitespace
+patches/*.patch -whitespace

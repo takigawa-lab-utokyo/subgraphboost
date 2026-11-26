@@ -1,0 +1,10 @@
+{
+  "mode": "presence",
+  "learning_rate": 0.1335316735841427,
+  "max_depth": 4,
+  "max_pattern_edges": 4,
+  "min_child_size": 31,
+  "reg_lambda": 0.04607821888089887,
+  "gamma": 0.0996463860908952,
+  "min_child_hessian": 0.0
+}

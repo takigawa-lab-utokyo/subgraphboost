@@ -1,0 +1,10 @@
+{
+  "mode": "count",
+  "learning_rate": 0.1156157995361947,
+  "max_depth": 4,
+  "max_pattern_edges": 4,
+  "min_child_size": 18,
+  "reg_lambda": 0.30234004205406434,
+  "gamma": 0.0,
+  "min_child_hessian": 0.054677946640965584
+}
